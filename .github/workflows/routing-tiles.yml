@@ -1,0 +1,130 @@
+# Fabrique et publie les données routières hors ligne (tuiles Valhalla) pour la Tunisie, l'Algérie et la Libye,
+# à partir d'OpenStreetMap (Geofabrik). Version de Valhalla = celle de la bibliothèque
+# valhalla-mobile utilisée par l'application (0.6.6 → Valhalla 3.9.2) : elles doivent correspondre.
+name: Fabrication et publication des routes hors ligne
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/routing-tiles.yml
+  schedule:
+    # Mise à jour trimestrielle (1er janvier, avril, juillet, octobre).
+    - cron: "0 3 1 1,4,7,10 *"
+
+permissions:
+  contents: write
+
+env:
+  VALHALLA_IMAGE: ghcr.io/valhalla/valhalla:3.9.2
+
+jobs:
+  tiles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - country: TN
+            geofabrik: tunisia
+            # Trajet de contrôle : Tunis → Sousse
+            test: '{"locations":[{"lat":36.8008,"lon":10.1800},{"lat":35.8256,"lon":10.6084}],"costing":"auto","format":"osrm","directions_options":{"units":"kilometers"}}'
+          - country: DZ
+            geofabrik: algeria
+            # Alger → Blida
+            test: '{"locations":[{"lat":36.7538,"lon":3.0588},{"lat":36.4700,"lon":2.8300}],"costing":"auto","format":"osrm","directions_options":{"units":"kilometers"}}'
+          - country: LY
+            geofabrik: libya
+            # Tripoli → Misrata
+            test: '{"locations":[{"lat":32.8872,"lon":13.1913},{"lat":32.3754,"lon":15.0925}],"costing":"auto","format":"osrm","directions_options":{"units":"kilometers"}}'
+    steps:
+      - name: Télécharger OpenStreetMap (${{ matrix.geofabrik }})
+        run: |
+          mkdir -p data
+          curl -sSfL -o data/region.osm.pbf "https://download.geofabrik.de/africa/${{ matrix.geofabrik }}-latest.osm.pbf"
+          ls -la data
+
+      - name: Construire les tuiles Valhalla
+        run: |
+          docker run --rm --user root -v "$PWD/data:/data" -w /data --entrypoint bash "$VALHALLA_IMAGE" -c '
+            set -e
+            valhalla_build_config --mjolnir-tile-dir /data/tiles --mjolnir-tile-extract /data/tiles.tar \
+              --mjolnir-admin /data/admins.sqlite > /data/valhalla.json
+            valhalla_build_admins -c /data/valhalla.json /data/region.osm.pbf
+            valhalla_build_tiles -c /data/valhalla.json /data/region.osm.pbf
+            valhalla_build_extract -c /data/valhalla.json -v --overwrite
+            ls -la /data
+          '
+
+      - name: Trajet de contrôle (hors ligne, sur les tuiles construites)
+        run: |
+          echo '${{ matrix.test }}' > data/test_request.json
+          docker run --rm --user root -v "$PWD/data:/data" -w /data --entrypoint bash "$VALHALLA_IMAGE" -c '
+            valhalla_service /data/valhalla.json route "$(cat /data/test_request.json)" > /data/test_route.json
+          '
+          python3 - <<'EOF'
+          import json
+          d = json.load(open("data/test_route.json"))
+          r = d["routes"][0]
+          print(f"code={d['code']} distance={r['distance']/1000:.1f} km duree={r['duration']/60:.0f} min etapes={len(r['legs'][0]['steps'])}")
+          assert d["code"] == "Ok" and r["distance"] > 10000
+          EOF
+
+      - name: Compresser et mesurer
+        run: |
+          mv data/tiles.tar "data/valhalla-${{ matrix.country }}.tar"
+          gzip -9 -k "data/valhalla-${{ matrix.country }}.tar"
+          cp data/test_route.json "data/valhalla-${{ matrix.country }}-test-route.json"
+          {
+            echo "### ${{ matrix.country }} (${{ matrix.geofabrik }})"
+            echo "| Fichier | Taille |"
+            echo "|---|---|"
+            for f in data/region.osm.pbf "data/valhalla-${{ matrix.country }}.tar" "data/valhalla-${{ matrix.country }}.tar.gz"; do
+              echo "| $(basename "$f") | $(du -h "$f" | cut -f1) ($(stat -c %s "$f") octets) |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Publier comme artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: valhalla-${{ matrix.country }}
+          path: |
+            data/valhalla-${{ matrix.country }}.tar.gz
+            data/valhalla-${{ matrix.country }}-test-route.json
+          retention-days: 30
+          compression-level: 0
+
+  # Publication : une « release » GitHub contenant valhalla-TN/DZ/LY.tar.gz. L'application
+  # télécharge https://github.com/zlbdproofficial/radar-go-data/releases/latest/download/valhalla-XX.tar.gz
+  publish:
+    needs: tiles
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Créer la publication
+        run: |
+          ls -la out
+          TAG="routes-$(date -u +%Y%m%d)-${{ github.run_number }}"
+          {
+            echo "Routes hors ligne pour RADAR GO (Valhalla 3.9.2), générées le $(date -u +%Y-%m-%d) depuis OpenStreetMap (Geofabrik)."
+            echo
+            echo "| Fichier | Taille |"
+            echo "|---|---|"
+            for f in out/*.tar.gz; do echo "| $(basename "$f") | $(du -h "$f" | cut -f1) |"; done
+            echo
+            echo "Données © contributeurs OpenStreetMap, disponibles sous licence ODbL : https://www.openstreetmap.org/copyright"
+          } > notes.md
+          gh release create "$TAG" out/*.tar.gz --title "Routes du $(date -u +%d/%m/%Y)" --notes-file notes.md --latest
+      - name: Garder seulement les 2 dernières publications
+        run: |
+          gh release list --limit 50 --json tagName --jq '.[2:][].tagName' | while read -r t; do
+            gh release delete "$t" --yes --cleanup-tag
+          done
