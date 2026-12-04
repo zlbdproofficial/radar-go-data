@@ -42,7 +42,8 @@ jobs:
       - name: Télécharger OpenStreetMap (${{ matrix.geofabrik }})
         run: |
           mkdir -p data
-          curl -sSfL -o data/region.osm.pbf "https://download.geofabrik.de/africa/${{ matrix.geofabrik }}-latest.osm.pbf"
+          # Geofabrik refuse parfois une connexion : jusqu'à 6 essais espacés.
+          curl -sSfL --retry 6 --retry-delay 30 --retry-all-errors --connect-timeout 30 -o data/region.osm.pbf "https://download.geofabrik.de/africa/${{ matrix.geofabrik }}-latest.osm.pbf"
           ls -la data
 
       - name: Construire les tuiles Valhalla
