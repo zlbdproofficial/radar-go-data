@@ -1,0 +1,56 @@
+# Base radars de RADAR GO : chaque jour, radars OpenStreetMap + radars validés par le serveur,
+# vérification, signature numérique (ECDSA P-256) et publication dans la release « radars ».
+# L'application refuse toute base dont la signature n'est pas valide.
+name: Base radars (OSM + signalements validés)
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * *"
+permissions:
+  contents: write
+concurrency:
+  group: radars
+  cancel-in-progress: false
+jobs:
+  radars:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SERVER_URL: ${{ vars.RADAR_SERVER_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Base publiée précédemment
+        run: gh release download radars --pattern radars.json --output previous.json || echo "première publication"
+      - name: Radars OpenStreetMap (Tunisie, Algérie, Libye)
+        run: python3 -I tools/update_radars.py osm.json
+      - name: Assemblage et vérification
+        id: build
+        run: |
+          set +e
+          python3 -I tools/build_radars.py osm.json previous.json "$SERVER_URL" radars.json
+          code=$?
+          set -e
+          if [ $code -eq 3 ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if [ $code -ne 0 ]; then exit $code; fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Signature
+        if: steps.build.outputs.changed == 'true'
+        env:
+          RADARS_SIGNING_KEY: ${{ secrets.RADARS_SIGNING_KEY }}
+        run: |
+          if [ -z "$RADARS_SIGNING_KEY" ]; then echo "Secret RADARS_SIGNING_KEY absent"; exit 1; fi
+          umask 077
+          printf '%s\n' "$RADARS_SIGNING_KEY" > key.pem
+          openssl dgst -sha256 -sign key.pem -out radars.json.sig radars.json
+          openssl ec -in key.pem -pubout -out pub.pem 2>/dev/null
+          openssl dgst -sha256 -verify pub.pem -signature radars.json.sig radars.json
+          rm -f key.pem
+      - name: Publication
+        if: steps.build.outputs.changed == 'true'
+        run: |
+          # Pré-publication : la release « radars » ne doit jamais devenir la « latest »
+          # (réservée aux routes hors ligne que l'application télécharge).
+          gh release view radars >/dev/null 2>&1 || gh release create radars --prerelease --latest=false \
+            --title "Base radars RADAR GO" --notes "Mise à jour automatique quotidienne. Données © contributeurs OpenStreetMap (ODbL) et signalements validés."
+          gh release upload radars radars.json radars.json.sig --clobber
