@@ -17,7 +17,8 @@ jobs:
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
-      SERVER_URL: ${{ vars.RADAR_SERVER_URL }}
+      # Adresse publique du serveur RADAR GO (radars validés).
+      SERVER_URL: https://radar-go.radar-go-server.workers.dev
     steps:
       - uses: actions/checkout@v4
       - name: Base publiée précédemment
