@@ -34,9 +34,27 @@ def valid(r):
                 and math.isfinite(r["lat"]) and math.isfinite(r["lon"]) and inside(r)
                 and (r.get("maxspeed") is None or (isinstance(r["maxspeed"], int) and 10 <= r["maxspeed"] <= 140))
                 and (r.get("direction") is None or (isinstance(r["direction"], (int, float)) and 0 <= r["direction"] < 360))
-                and r.get("source") in ("osm", "report"))
+                and r.get("source") in ("osm", "report")
+                and valid_kind(r))
     except (KeyError, TypeError):
         return False
+
+
+KINDS = ("speed", "red_light", "average")
+
+
+def valid_kind(r):
+    """Type de radar ; une zone de vitesse moyenne a une fin dans le même pays, à 100 m – 60 km."""
+    kind = r.get("kind", "speed")
+    if kind not in KINDS:
+        return False
+    has_end = "end_lat" in r or "end_lon" in r
+    if kind != "average":
+        return not has_end
+    end = {"lat": r.get("end_lat"), "lon": r.get("end_lon"), "country": r.get("country")}
+    if not all(isinstance(end[k], (int, float)) and math.isfinite(end[k]) for k in ("lat", "lon")):
+        return False
+    return inside(end) and 100 <= dist(r, end) <= 60000
 
 
 def dist(a, b):
